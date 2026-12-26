@@ -1,0 +1,5 @@
+# pg_learned_btree extension
+comment = 'Zero-kernel-patch adaptive 2D learned nbtree split & bottom-up GC policy with per-index online bgworker training'
+default_version = '1.0'
+module_pathname = '$libdir/pg_learned_btree'
+relocatable = true

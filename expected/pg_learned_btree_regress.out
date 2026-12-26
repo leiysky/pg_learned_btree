@@ -1,0 +1,193 @@
+-- pg_learned_btree regression test (zero-kernel-patch PGXS extension on vanilla PG 18)
+CREATE EXTENSION IF NOT EXISTS pg_learned_btree;
+CREATE EXTENSION IF NOT EXISTS amcheck;
+-- Verify GUCs
+SHOW pg_learned_btree.default_mode;
+ pg_learned_btree.default_mode 
+-------------------------------
+ off
+(1 row)
+
+-- Test table with PK, UNIQUE, secondary btree index, and non-btree (hash) index
+CREATE TABLE lbt_reg_t (
+    id bigint PRIMARY KEY,
+    k bigint NOT NULL,
+    u text UNIQUE,
+    h int NOT NULL,
+    pad text
+);
+CREATE INDEX lbt_reg_k_idx ON lbt_reg_t (k);
+CREATE INDEX lbt_reg_h_hash ON lbt_reg_t USING hash (h);
+-- Verify native disk relam = 403 (btree) for all btree indexes
+SELECT relname, relam
+FROM pg_class
+WHERE relname IN ('lbt_reg_t_pkey', 'lbt_reg_k_idx', 'lbt_reg_t_u_key')
+ORDER BY relname;
+     relname     | relam 
+-----------------+-------
+ lbt_reg_k_idx   |   403
+ lbt_reg_t_pkey  |   403
+ lbt_reg_t_u_key |   403
+(3 rows)
+
+-- Table-level hot switch applies ONLY to btree indexes (3, ignoring hash index)
+SELECT learned_btree_set_mode('lbt_reg_t', 'frozen') AS frozen_btree_cnt;
+ frozen_btree_cnt 
+------------------
+                3
+(1 row)
+
+-- Invalid mode rejected cleanly
+SELECT learned_btree_set_mode('lbt_reg_t', 'bogus_mode');
+ERROR:  invalid pg_learned_btree mode "bogus_mode"
+HINT:  Valid modes are 'off', 'frozen', and 'online'.
+-- Non-btree index rejected cleanly
+SELECT learned_btree_set_mode('lbt_reg_h_hash', 'online');
+ERROR:  index "lbt_reg_h_hash" is not a btree index
+-- Bulk INSERT + ON CONFLICT + COPY + UPDATE in frozen mode
+INSERT INTO lbt_reg_t
+SELECT g, (g * 7919) % 4000, 'u_' || g, g % 100, repeat('a', 60)
+FROM generate_series(1, 12000) g;
+INSERT INTO lbt_reg_t VALUES (1, 42, 'u_1', 1, 'conflict_upd')
+ON CONFLICT (id) DO UPDATE SET k = EXCLUDED.k, pad = EXCLUDED.pad;
+COPY lbt_reg_t FROM STDIN;
+UPDATE lbt_reg_t SET k = k + 50000 WHERE id <= 6000;
+-- Verify frozen mode intercepted full-page events with zero online updates
+SELECT table_name, index_name, mode, active_gen = 0 AS is_prior,
+       full_page_events > 0 AS saw_full_pages,
+       online_updates = 0 AS zero_online_updates
+FROM pg_stat_learned_btree
+WHERE table_name = 'lbt_reg_t'
+ORDER BY index_name;
+ table_name |   index_name    |  mode  | is_prior | saw_full_pages | zero_online_updates 
+------------+-----------------+--------+----------+----------------+---------------------
+ lbt_reg_t  | lbt_reg_k_idx   | frozen | t        | t              | t
+ lbt_reg_t  | lbt_reg_t_pkey  | frozen | t        | t              | t
+ lbt_reg_t  | lbt_reg_t_u_key | frozen | t        | t              | t
+(3 rows)
+
+-- Switch single index to online & verify per-index override
+SELECT learned_btree_set_mode('lbt_reg_k_idx', 'online') AS single_idx_cnt;
+ single_idx_cnt 
+----------------
+              1
+(1 row)
+
+SELECT index_name, mode
+FROM pg_stat_learned_btree
+WHERE table_name = 'lbt_reg_t'
+ORDER BY index_name;
+   index_name    |  mode  
+-----------------+--------
+ lbt_reg_k_idx   | online
+ lbt_reg_t_pkey  | frozen
+ lbt_reg_t_u_key | frozen
+(3 rows)
+
+-- Reset single index and verify counters zeroed
+SELECT learned_btree_reset('lbt_reg_k_idx') AS reset_cnt;
+ reset_cnt 
+-----------
+         1
+(1 row)
+
+SELECT index_name, mode, full_page_events, splits_total, online_updates, rollbacks
+FROM pg_stat_learned_btree
+WHERE index_name = 'lbt_reg_k_idx';
+  index_name   |  mode  | full_page_events | splits_total | online_updates | rollbacks 
+---------------+--------+------------------+--------------+----------------+-----------
+ lbt_reg_k_idx | online |                0 |            0 |              0 |         0
+(1 row)
+
+-- Hot switch table OFF: verify rd_indam->aminsert reverts to stock btinsert (0 new events)
+SELECT learned_btree_set_mode('lbt_reg_t', 'off') AS off_cnt;
+ off_cnt 
+---------
+       3
+(1 row)
+
+SELECT learned_btree_reset('lbt_reg_t') AS reset_all_cnt;
+ reset_all_cnt 
+---------------
+             3
+(1 row)
+
+INSERT INTO lbt_reg_t
+SELECT g, g, 'u_' || g, g % 100, repeat('b', 60)
+FROM generate_series(20001, 26000) g;
+SELECT index_name, mode, full_page_events
+FROM pg_stat_learned_btree
+WHERE table_name = 'lbt_reg_t'
+ORDER BY index_name;
+   index_name    | mode | full_page_events 
+-----------------+------+------------------
+ lbt_reg_k_idx   | off  |                0
+ lbt_reg_t_pkey  | off  |                0
+ lbt_reg_t_u_key | off  |                0
+(3 rows)
+
+-- Verify native planner MIN/MAX optimization works on btree index
+ANALYZE lbt_reg_t;
+EXPLAIN (COSTS OFF) SELECT min(k), max(k) FROM lbt_reg_t;
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Result
+   InitPlan 1
+     ->  Limit
+           ->  Index Only Scan using lbt_reg_k_idx on lbt_reg_t
+   InitPlan 2
+     ->  Limit
+           ->  Index Only Scan Backward using lbt_reg_k_idx on lbt_reg_t lbt_reg_t_1
+(7 rows)
+
+-- Partitioned table support
+CREATE TABLE lbt_part (id bigint, k bigint) PARTITION BY RANGE (id);
+CREATE TABLE lbt_part_1 PARTITION OF lbt_part FOR VALUES FROM (1) TO (5001);
+CREATE TABLE lbt_part_2 PARTITION OF lbt_part FOR VALUES FROM (5001) TO (10001);
+CREATE INDEX lbt_part_k_idx ON lbt_part (k);
+SELECT learned_btree_set_mode('lbt_part', 'frozen') AS part_idx_cnt;
+ part_idx_cnt 
+--------------
+            2
+(1 row)
+
+INSERT INTO lbt_part SELECT g, (g * 13) % 5000 FROM generate_series(1, 9000) g;
+SELECT count(*) FROM lbt_part;
+ count 
+-------
+  9000
+(1 row)
+
+-- Strict amcheck verification on every btree index
+SELECT bt_index_parent_check('lbt_reg_t_pkey'::regclass, true);
+ bt_index_parent_check 
+-----------------------
+ 
+(1 row)
+
+SELECT bt_index_parent_check('lbt_reg_k_idx'::regclass, true);
+ bt_index_parent_check 
+-----------------------
+ 
+(1 row)
+
+SELECT bt_index_parent_check('lbt_reg_t_u_key'::regclass, true);
+ bt_index_parent_check 
+-----------------------
+ 
+(1 row)
+
+SELECT bt_index_parent_check('lbt_part_1_k_idx'::regclass, true);
+ bt_index_parent_check 
+-----------------------
+ 
+(1 row)
+
+SELECT bt_index_parent_check('lbt_part_2_k_idx'::regclass, true);
+ bt_index_parent_check 
+-----------------------
+ 
+(1 row)
+
+DROP TABLE lbt_part;
+DROP TABLE lbt_reg_t;
