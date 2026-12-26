@@ -8,11 +8,13 @@
 
 It requires **zero modifications to PostgreSQL source code, on-disk 8 KB B-Tree page formats, or WAL record layouts**. Indexes remain standard native `btree` (`relam = 403`), preserving out-of-the-box compatibility with `PRIMARY KEY`, `UNIQUE`, partitioned tables, planner `MIN`/`MAX` fast paths, `pg_upgrade`, physical replication, and `amcheck`.
 
-Companion essay: *I Finally Learned B-Tree by Writing a Learned B-Tree*.
+Companion essay: *I Finally Learned B-Tree by Writing a Learned B-Tree*. Full architecture, fixed-point math, feature table, and training equations: [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ---
 
 ## How It Works
+
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the complete 16-feature byte-space specification, Q8.7 integer MAC/decoding equations, 3-stage offline trainer (`sim-trainer`), and online counterfactual NLMS + shadow EWMA rollback formulas.
 
 1. **In-Memory `IndexAmRoutine` Hot-Swapping (`0` DDL changes)**
    PostgreSQL allocates a private, non-`const` `IndexAmRoutine` (`rd_indam`) inside each cached index relation's `rd_indexcxt`. When loaded via `shared_preload_libraries`, `pg_learned_btree` hooks executor startup and `COPY` to swap `idxrel->rd_indam->aminsert` to `lbtinsert` on opted-in `btree` indexes, and snaps it directly back to stock `btinsert` when set to `'off'`.
@@ -26,6 +28,8 @@ Companion essay: *I Finally Learned B-Tree by Writing a Learned B-Tree*.
 ---
 
 ## Repository Layout
+
+- `docs/DESIGN.md` — full specification of the coupled 2D control policy, 24 B `LearnedNbtreePageDyn` layout, 16D byte-space features, offline 3-stage training pipeline, and online `bgworker` trainer.
 
 - `pg_learned_btree.c`, `pg_learned_btree.control`, `pg_learned_btree--1.0.sql` — PGXS extension entry point, `rd_indam` hot-swap hooks, shared memory, GUCs, `bgworker`, and SQL views.
 - `lbt_policy.c`, `lbt_online_trainer.h`, `include/learned_nbtree_weights.h` — 24 B page-state table, 16D byte-space feature extraction, Q8.7 `int16` inference, and pure C99 online counterfactual NLMS trainer with shadow rollback.
