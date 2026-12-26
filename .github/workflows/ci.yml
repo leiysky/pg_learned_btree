@@ -43,8 +43,13 @@ jobs:
           pg_learned_btree.bgworker_naptime_ms = 50
           port = 55432
           listen_addresses = 'localhost'
+          unix_socket_directories = '/tmp'
           EOF
-          "$PG_BIN/pg_ctl" -D /tmp/pgdata -l /tmp/pg.log start
+          if ! "$PG_BIN/pg_ctl" -D /tmp/pgdata -l /tmp/pg.log start; then
+            echo "=== /tmp/pg.log ==="
+            cat /tmp/pg.log || true
+            exit 1
+          fi
           status=0
           make PG_CONFIG="$PG_BIN/pg_config" installcheck || status=$?
           if [ "$status" -ne 0 ]; then
