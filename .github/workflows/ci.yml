@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and install extension
+        run: |
+          make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+          sudo make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
+
+      - name: Run standalone online trainer tests
+        run: make test-trainer
+
+      - name: Run PostgreSQL 18 regression suite (installcheck)
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+          PGPORT: "55432"
+          PGHOST: localhost
+        run: |
+          export PGUSER="$USER"
+          "$PG_BIN/initdb" -D /tmp/pgdata --auth=trust --encoding=UTF8 --no-locale
+          cat >> /tmp/pgdata/postgresql.conf <<'EOF'
+          shared_preload_libraries = 'pg_learned_btree'
+          pg_learned_btree.bgworker_naptime_ms = 50
+          port = 55432
+          listen_addresses = 'localhost'
+          EOF
+          "$PG_BIN/pg_ctl" -D /tmp/pgdata -l /tmp/pg.log start
+          status=0
+          make PG_CONFIG="$PG_BIN/pg_config" installcheck || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "=== regression.diffs ==="
+            cat regression.diffs || true
+            echo "=== /tmp/pg.log ==="
+            cat /tmp/pg.log || true
+          fi
+          "$PG_BIN/pg_ctl" -D /tmp/pgdata stop -m immediate
+          exit "$status"
+
+      - name: Run sim-trainer parity and simulator tests
+        run: cargo test --manifest-path sim-trainer/Cargo.toml --release
+
+  required:
+    name: required
+    runs-on: ubuntu-24.04
+    needs: [test]
+    if: ${{ always() }}
+    steps:
+      - name: Check required jobs
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          if [ "$TEST_RESULT" != "success" ]; then
+            echo "Required job 'test' failed with result: $TEST_RESULT"
+            exit 1
+          fi
