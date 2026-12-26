@@ -1,5 +1,9 @@
 # pg_learned_btree
 
+> [!WARNING]
+> **For entertainment and educational hacking only — NOT recommended for production use.**
+> This extension monkey-patches cached `IndexAmRoutine` (`rd_indam->aminsert`) function pointers in memory to explore PostgreSQL 18 `nbtree` internals. Spin it up in a disposable scratch instance for fun, read the companion essay, and keep it far away from any production database.
+
 `pg_learned_btree` is a zero-kernel-patch loadable extension for **PostgreSQL 18** (`USE_PGXS=1`) that replaces hardcoded `nbtree` leaf-split and pre-split heap-cleanup heuristics with a **1.7 KB (`842 × int16`) fixed-point neural policy** and an optional **per-index online background trainer**.
 
 It requires **zero modifications to PostgreSQL source code, on-disk 8 KB B-Tree page formats, or WAL record layouts**. Indexes remain standard native `btree` (`relam = 403`), preserving out-of-the-box compatibility with `PRIMARY KEY`, `UNIQUE`, partitioned tables, planner `MIN`/`MAX` fast paths, `pg_upgrade`, physical replication, and `amcheck`.
